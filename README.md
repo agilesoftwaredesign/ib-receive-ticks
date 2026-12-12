@@ -170,9 +170,11 @@ The schema is derived from `rtt-convert/rtt_to_sqlite.py` with OHLCV instead of 
 
 | table | content |
 |---|---|
-| `sources` | one row per series, keyed by `source_id` (referenced by `ticks.source` and the `compression_*` tables); `detail` is a JSON object with `symbol`, `exchange`, `instrument_type`, `expiry`, `contract-id` and `imported_at` (last update, UTC ISO 8601) |
-| `ticks` | 1-second bars: `source, ts_no_tz, open, high, low, close, volume` |
-| `compression_M1`, `compression_M15`, `compression_M30`, `compression_H1`, `compression_D1` | compressions of `ticks`, same columns, keyed by `(source, ts_no_tz)` |
+| `sources` | one row per series, keyed by `source_id` (no other table references it); `detail` is a JSON object with `symbol`, `exchange`, `instrument_type`, `expiry`, `contract-id` and `imported_at` (last update, UTC ISO 8601) |
+| `ticks` | 1-second bars: `ts_no_tz, open, high, low, close, volume` |
+| `compression_M1`, `compression_M15`, `compression_M30`, `compression_H1`, `compression_D1` | compressions of `ticks`, same columns, keyed by `ts_no_tz` |
+
+Older files that still have a `source` column in `ticks` and the `compression_*` tables are migrated (column dropped) the next time the script writes to them.
 
 `ts_no_tz` is the bar start as wall-clock time in `settings.timezone`, epoch seconds as if UTC. Buckets are aligned
 to the wall clock, so with a US session opening at 15:30 the first hourly bar (15:00) holds only 30 minutes.

@@ -4,7 +4,7 @@ One database per contract, same path scheme as the RTT converter:
     stocks (STK) and contracts without an expiry:  <data-dir>/<SYMBOL>/<SYMBOL>.sqlite         (data/AAPL/AAPL.sqlite)
     futures:                                       <data-dir>/<SYMBOL>/<SYMBOL>-<YYYYMM>.sqlite (data/DAX/DAX-202612.sqlite)
 `ticks` holds the base timeframe of 1 second (OHLCV); `compression_M1` ... `compression_H1` are pre-computed
-compressions of it. Each (symbol, what-to-show, session) series is one row in `sources`.
+compressions of it. The contract is described by one row in `sources` (no foreign keys point to it).
 """
 
 import calendar
@@ -16,14 +16,13 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 SOURCES_DDL = """CREATE TABLE IF NOT EXISTS sources (
-    source_id INTEGER PRIMARY KEY,  -- referenced by ticks.source
+    source_id INTEGER PRIMARY KEY,
     detail    TEXT NOT NULL CHECK (json_valid(detail)))  -- JSON object: symbol, exchange, instrument_type, expiry,
                                                          -- imported_at (last update time, UTC ISO 8601)"""
 
 # base timeframe: 1 second
 TICKS_DDL = """CREATE TABLE IF NOT EXISTS ticks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        source INTEGER NOT NULL,
         ts_no_tz INTEGER NOT NULL,  -- bar start, wall-clock time without timezone; epoch seconds as if UTC
         open REAL NOT NULL,
         high REAL NOT NULL,
@@ -41,14 +40,13 @@ TIMEFRAMES = {
 }
 
 COMPRESSED_DDL = """CREATE TABLE IF NOT EXISTS {table} (
-        source INTEGER NOT NULL,
         ts_no_tz INTEGER NOT NULL,  -- bucket start, same encoding as ticks.ts_no_tz
         open REAL NOT NULL,
         high REAL NOT NULL,
         low REAL NOT NULL,
         close REAL NOT NULL,
         volume INTEGER,  -- NULL if all underlying volumes are unknown
-        PRIMARY KEY (source, ts_no_tz)) WITHOUT ROWID"""
+        PRIMARY KEY (ts_no_tz)) WITHOUT ROWID"""
 
 
 def default_out_path(
@@ -103,8 +101,7 @@ def last_ts(db_path, symbol: str, sec_type: str, expiry: str | None) -> int | No
     source_id = get_source(con, symbol, sec_type, expiry)
     if source_id:
         try:
-            q = "SELECT MAX(ts_no_tz) FROM ticks WHERE source=?"
-            row = con.execute(q, (source_id[0],)).fetchone()
+            row = con.execute("SELECT MAX(ts_no_tz) FROM ticks").fetchone()
         except sqlite3.OperationalError:  # file without our tables
             row = None
     else:
@@ -113,14 +110,14 @@ def last_ts(db_path, symbol: str, sec_type: str, expiry: str | None) -> int | No
     return row[0] if row else None
 
 
-def compress(con: sqlite3.Connection, source: int, from_ts: int) -> None:
-    """Recompute all compression tables for `source` from the bucket containing `from_ts` onwards."""
+def compress(con: sqlite3.Connection, from_ts: int) -> None:
+    """Recompute all compression tables from the bucket containing `from_ts` onwards."""
     for table, secs in TIMEFRAMES.items():
         start = from_ts - from_ts % secs
         rows = con.execute(
             "SELECT ts_no_tz, open, high, low, close, volume FROM ticks "
-            "WHERE source=? AND ts_no_tz>=? ORDER BY ts_no_tz",
-            (source, start),
+            "WHERE ts_no_tz>=? ORDER BY ts_no_tz",
+            (start,),
         )
         out = []
         for bucket, grp in groupby(rows, key=lambda r: r[0] - r[0] % secs):
@@ -128,7 +125,6 @@ def compress(con: sqlite3.Connection, source: int, from_ts: int) -> None:
             vols = [r[5] for r in g if r[5] is not None]
             out.append(
                 (
-                    source,
                     bucket,
                     g[0][1],
                     max(r[2] for r in g),
@@ -138,9 +134,28 @@ def compress(con: sqlite3.Connection, source: int, from_ts: int) -> None:
                 )
             )
         con.execute(
-            f"DELETE FROM {table} WHERE source=? AND ts_no_tz>=?", (source, start)
+            f"DELETE FROM {table} WHERE ts_no_tz>=?", (start,)
         )
-        con.executemany(f"INSERT INTO {table} VALUES (?,?,?,?,?,?,?)", out)
+        con.executemany(f"INSERT INTO {table} VALUES (?,?,?,?,?,?)", out)
+
+
+def drop_source_columns(con: sqlite3.Connection) -> None:
+    """Migrate older files: remove the `source` column from `ticks` and the compression tables if present."""
+    with con:
+        if "source" in [r[1] for r in con.execute("PRAGMA table_info(ticks)")]:
+            con.execute("DROP INDEX IF EXISTS ix_ticks_src_ts")
+            con.execute("ALTER TABLE ticks DROP COLUMN source")
+        for table in TIMEFRAMES:
+            if "source" not in [r[1] for r in con.execute(f"PRAGMA table_info({table})")]:
+                continue
+            # `source` is part of the primary key, so the table has to be rebuilt
+            con.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
+            con.execute(COMPRESSED_DDL.format(table=table))
+            con.execute(
+                f"INSERT OR IGNORE INTO {table} SELECT ts_no_tz,open,high,low,close,volume "
+                f"FROM {table}_old ORDER BY source, ts_no_tz"
+            )
+            con.execute(f"DROP TABLE {table}_old")
 
 
 def write_bars(
@@ -153,7 +168,7 @@ def write_bars(
     contract_id: int,
     tz: ZoneInfo,
 ):
-    """Merge 1-second `bars` into the SQLite at `db_path` as source `series`; returns the stored tick count.
+    """Merge 1-second `bars` into the SQLite at `db_path` ; returns the stored tick count.
 
     Stored ticks between the first and last bar are replaced, everything else is kept, so overlapping or
     repeated fetches are idempotent and history accumulates. The compression tables are refreshed from the
@@ -190,6 +205,7 @@ def write_bars(
         )
     con.execute(TICKS_DDL)
     con.execute(SOURCES_DDL)
+    drop_source_columns(con)
     con.execute("CREATE INDEX IF NOT EXISTS ix_ticks_src_ts ON ticks(ts_no_tz)")
     for table in TIMEFRAMES:
         con.execute(COMPRESSED_DDL.format(table=table))
@@ -205,14 +221,14 @@ def write_bars(
         if rows:
             rows.sort()
             con.execute(
-                "DELETE FROM ticks WHERE source=? AND ts_no_tz BETWEEN ? AND ?",
-                (source, rows[0][0], rows[-1][0]),
+                "DELETE FROM ticks WHERE ts_no_tz BETWEEN ? AND ?",
+                (rows[0][0], rows[-1][0]),
             )
             con.executemany(
-                "INSERT INTO ticks(source,ts_no_tz,open,high,low,close,volume) VALUES (?,?,?,?,?,?,?)",
-                ((source, *r) for r in rows),
+                "INSERT INTO ticks(ts_no_tz,open,high,low,close,volume) VALUES (?,?,?,?,?,?)",
+                rows,
             )
-            compress(con, source, rows[0][0])
+            compress(con, rows[0][0])
         now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         detail_json = {
             "symbol": symbol,
