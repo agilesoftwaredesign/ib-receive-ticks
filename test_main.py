@@ -13,7 +13,9 @@ from pathlib import Path
 
 from config import Instrument
 from ib_async import ContractDetails, Future, Stock
-from main import resolve_contract
+from datetime import date
+
+from main import resolve_contract, resolve_contracts
 from store import default_out_path
 
 # --------------------------------------------------------------------------- #
@@ -198,6 +200,40 @@ class TestFutureRollOver(unittest.TestCase):
         sel = resolve_contract(FakeIB(active), inst)
         self.assertEqual(sel.contract.lastTradeDateOrContractMonth, "202609")
         self.assertEqual(sel.contract.conId, 3003)
+
+
+class TestUpcomingContract(unittest.TestCase):
+    """Within ROLL_DAYS of the front month's last trading day the next contract is recorded too."""
+
+    def _active(self):
+        return [
+            _future_details("20260320", 1001),
+            _future_details("20260619", 2002),
+            _future_details("20260918", 3003),
+        ]
+
+    def test_far_from_expiry_only_front_month(self):
+        got = resolve_contracts(FakeIB(self._active()), _fut(), today=date(2026, 3, 10))
+        self.assertEqual([d.contract.conId for d in got], [1001])
+
+    def test_within_three_days_front_and_next(self):
+        got = resolve_contracts(FakeIB(self._active()), _fut(), today=date(2026, 3, 17))
+        self.assertEqual([d.contract.conId for d in got], [1001, 2002])
+
+    def test_on_the_last_trading_day_front_and_next(self):
+        got = resolve_contracts(FakeIB(self._active()), _fut(), today=date(2026, 3, 20))
+        self.assertEqual([d.contract.conId for d in got], [1001, 2002])
+
+    def test_pinned_expiry_never_adds_a_contract(self):
+        got = resolve_contracts(
+            FakeIB(self._active()), _fut(expiry="202603"), today=date(2026, 3, 19)
+        )
+        self.assertEqual([d.contract.conId for d in got], [1001])
+
+    def test_month_only_expiry_gives_front_only(self):
+        active = [_future_details("202603", 1001), _future_details("202606", 2002)]
+        got = resolve_contracts(FakeIB(active), _fut(), today=date(2026, 3, 19))
+        self.assertEqual([d.contract.conId for d in got], [1001])
 
 
 if __name__ == "__main__":

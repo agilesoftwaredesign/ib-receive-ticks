@@ -5,7 +5,7 @@ import random
 import sys
 import time
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from alert import DownMonitor, build_message, send_email
@@ -24,6 +24,8 @@ DEFAULT_UPDATE_EVERY_MIN = 15
 DEFAULT_WAIT_TO_RECONNECT_MIN = 5
 DEFAULT_LOG_FILE = "ib-receive-ticks.log"
 CHECK_SECONDS = 10  # how often the connection is checked while waiting (TWS-is-up check)
+ROLL_DAYS = 3  # an unpinned future also records the next contract when the front month ends within this many days
+UPCOMING_SEED_DAYS = 0  # days loaded (0 = today's session) when the upcoming contract has no data yet
 MIN_SECONDS = 60  # IB rejects very short durations (error 321); a longer one only overlaps stored bars
 
 
@@ -110,8 +112,8 @@ def parse_args():
     return args
 
 
-def resolve_contract(ib: IB, inst: Instrument) -> ContractDetails:
-    """Return the ContractDetails to fetch; raises ValueError if it is missing or ambiguous."""
+def _resolve_all(ib: IB, inst: Instrument) -> list[ContractDetails]:
+    """All matching contracts, the earliest expiry first; raises ValueError if none or ambiguous."""
     if inst.sec_type == "STK":
         details = ib.reqContractDetails(
             Stock(inst.symbol, inst.exchange or "SMART", inst.currency or "USD")
@@ -144,7 +146,45 @@ def resolve_contract(ib: IB, inst: Instrument) -> ContractDetails:
         )  # front month first
     if not details:
         raise ValueError(f"Could not resolve contract for {inst.symbol}")
-    return details[0]
+    return details
+
+
+def resolve_contract(ib: IB, inst: Instrument) -> ContractDetails:
+    """Return the ContractDetails of the pinned contract, or of the front month; raises ValueError if missing or ambiguous."""
+    return _resolve_all(ib, inst)[0]
+
+
+def last_trade_date(details: ContractDetails) -> date | None:
+    """IB's last trading day of a contract, or None if IB only gave the contract month."""
+    for raw in (details.contract.lastTradeDateOrContractMonth, details.realExpirationDate):
+        if raw and len(raw) >= 8 and raw[:8].isdigit():
+            return datetime.strptime(raw[:8], "%Y%m%d").date()
+    return None
+
+
+def resolve_contracts(
+    ib: IB, inst: Instrument, today: date | None = None
+) -> list[ContractDetails]:
+    """The contracts to record for `inst`: the pinned one or the front month, plus (unpinned futures only) the
+    next contract month once the front month ends within ROLL_DAYS days, so both are recorded around the roll.
+    Weekly/same-month contracts are not treated specially: the upcoming one is the next different month."""
+    details = _resolve_all(ib, inst)
+    front = details[0]
+    if inst.sec_type != "FUT" or inst.expiry:
+        return [front]
+    expires = last_trade_date(front)
+    if expires is None:
+        return [front]
+    if today is None:
+        today = datetime.now(ZoneInfo(front.timeZoneId or "UTC")).date()
+    if (expires - today).days > ROLL_DAYS:
+        return [front]
+    month = front.contract.lastTradeDateOrContractMonth[:6]
+    upcoming = next(
+        (d for d in details[1:] if d.contract.lastTradeDateOrContractMonth[:6] != month),
+        None,
+    )
+    return [front, upcoming] if upcoming else [front]
 
 
 def sessions(details, all_hours: bool, days: int) -> list[tuple[datetime, datetime]]:
@@ -227,16 +267,22 @@ def ib_info(details: ContractDetails) -> dict:
 
 
 def fetch_instrument(
-    ib: IB, inst: Instrument, cfg: Config, pacer: Pacer, days: int | None
+    ib: IB,
+    inst: Instrument,
+    cfg: Config,
+    pacer: Pacer,
+    days: int | None,
+    details: ContractDetails,
+    upcoming: bool = False,
 ) -> bool:
-    """Download one instrument and store it. Returns False if it was skipped.
+    """Download one contract of an instrument and store it. Returns False if it was skipped.
 
-    days=None: update an instrument that already has data, from its newest stored second up to now.
-    days=N:    initial load of the last N days, only for an instrument that has no data yet.
-    Raises ValueError if the contract cannot be resolved.
+    days=None: update a contract that already has data, from its newest stored second up to now.
+    days=N:    initial load of the last N days, only for a contract that has no data yet.
+    upcoming:  the next contract month during a roll; with days=None and no data yet it starts recording
+               (UPCOMING_SEED_DAYS) instead of being skipped.
     """
     tz = ZoneInfo(cfg.settings.timezone)
-    details = resolve_contract(ib, inst)
     contract = details.contract
     expiry = (
         contract.lastTradeDateOrContractMonth[:6] if contract.secType == "FUT" else None
@@ -272,6 +318,9 @@ def fetch_instrument(
     )
     now = datetime.now(timezone.utc)
     since = None
+    if days is None and done_until is None and upcoming:
+        log.info(f"Upcoming contract {series} has no data yet: starting to record it")
+        days = UPCOMING_SEED_DAYS
     if days is None:
         if done_until is None:
             log.info(
@@ -344,8 +393,20 @@ def run_once(ib: IB, cfg: Config, pacer: Pacer, days: int | None) -> int:
         log.info(f"=== {inst.symbol} ===")
         if inst.skip:
             log.info("-- skip --")
+            skipped += 1
+            continue
         try:
-            if (not inst.skip) and fetch_instrument(ib, inst, cfg, pacer, days):
+            contracts = resolve_contracts(ib, inst)
+            if len(contracts) > 1:
+                log.info(
+                    f"{inst.symbol}: front month ends within {ROLL_DAYS} days, recording "
+                    f"{len(contracts)} contracts"
+                )
+            fetched = [
+                fetch_instrument(ib, inst, cfg, pacer, days, d, upcoming=i > 0)
+                for i, d in enumerate(contracts)
+            ]
+            if any(fetched):
                 done += 1
             else:
                 skipped += 1

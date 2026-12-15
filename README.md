@@ -74,6 +74,16 @@ folder/file symbol, e.g. `FDXM` for the mini DAX (see [Folder structure](#folder
 Futures use the front month unless `expiry: YYYYMM` is set; an update keeps following the front month, so pin
 `expiry` to keep updating an older contract after a roll.
 
+**Roll-over:** for a future without a pinned `expiry`, once the front month's last trading day (as reported by IB) is
+within 3 days (`ROLL_DAYS` in `main.py`), the next contract month is recorded as well. Its file
+(`<SYMBOL>-<YYYYMM>.sqlite`, the month taken from IB's data for that very contract) is created automatically and
+starts with today's session; after the front month expires only the new contract is followed. If IB gives only a
+contract month and no day, no second contract is added.
+
+**Known limitation – weekly contracts:** weekly expirations are not handled. Contracts that share a month with the
+front month would share a file name, so the "upcoming" contract is the next *different* month, and a symbol that
+lists weeklies may resolve its front month to a weekly. Use `trading_class` or a pinned `expiry` for such symbols.
+
 ## TWS-is-up check (e-mail alerts)
 
 The optional `alerts:` section of `config.yaml` (see `config.yaml.example`) sends an e-mail when TWS / IB Gateway is
