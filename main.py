@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from alert import DownMonitor, build_message, send_email
 from config import Config, Instrument, load_config
 from ib_async import IB, ContractDetails, Future, Stock
+from migrate import migrate_all
 from store import default_out_path, from_epoch, last_ts, write_bars
 
 # https://github.com/ib-api-reloaded/ib_async
@@ -352,6 +353,7 @@ def main() -> int:
     except ValueError as e:
         log.error(f"Config error: {e}")
         return 1
+    migrate_all(cfg.settings.data)
     host = args.host or cfg.connection.host
     port = args.port or cfg.connection.port
     client_id = (

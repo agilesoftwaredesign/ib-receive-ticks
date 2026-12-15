@@ -15,38 +15,8 @@ from itertools import groupby
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-SOURCES_DDL = """CREATE TABLE IF NOT EXISTS sources (
-    source_id INTEGER PRIMARY KEY,
-    detail    TEXT NOT NULL CHECK (json_valid(detail)))  -- JSON object: symbol, exchange, instrument_type, expiry,
-                                                         -- imported_at (last update time, UTC ISO 8601)"""
-
-# base timeframe: 1 second
-TICKS_DDL = """CREATE TABLE IF NOT EXISTS ticks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts_no_tz INTEGER NOT NULL,  -- bar start, wall-clock time without timezone; epoch seconds as if UTC
-        open REAL NOT NULL,
-        high REAL NOT NULL,
-        low REAL NOT NULL,
-        close REAL NOT NULL,
-        volume INTEGER)  -- NULL if unknown"""
-
-# compressions of `ticks`: table name -> bucket length in seconds (buckets are aligned to the wall clock)
-TIMEFRAMES = {
-    "compression_M1": 60,
-    "compression_M15": 15 * 60,
-    "compression_M30": 30 * 60,
-    "compression_H1": 60 * 60,
-    "compression_D1": 24 * 60 * 60,
-}
-
-COMPRESSED_DDL = """CREATE TABLE IF NOT EXISTS {table} (
-        ts_no_tz INTEGER NOT NULL,  -- bucket start, same encoding as ticks.ts_no_tz
-        open REAL NOT NULL,
-        high REAL NOT NULL,
-        low REAL NOT NULL,
-        close REAL NOT NULL,
-        volume INTEGER,  -- NULL if all underlying volumes are unknown
-        PRIMARY KEY (ts_no_tz)) WITHOUT ROWID"""
+from migrate import migrate
+from schema import TIMEFRAMES
 
 
 def default_out_path(
@@ -139,25 +109,6 @@ def compress(con: sqlite3.Connection, from_ts: int) -> None:
         con.executemany(f"INSERT INTO {table} VALUES (?,?,?,?,?,?)", out)
 
 
-def drop_source_columns(con: sqlite3.Connection) -> None:
-    """Migrate older files: remove the `source` column from `ticks` and the compression tables if present."""
-    with con:
-        if "source" in [r[1] for r in con.execute("PRAGMA table_info(ticks)")]:
-            con.execute("DROP INDEX IF EXISTS ix_ticks_src_ts")
-            con.execute("ALTER TABLE ticks DROP COLUMN source")
-        for table in TIMEFRAMES:
-            if "source" not in [r[1] for r in con.execute(f"PRAGMA table_info({table})")]:
-                continue
-            # `source` is part of the primary key, so the table has to be rebuilt
-            con.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
-            con.execute(COMPRESSED_DDL.format(table=table))
-            con.execute(
-                f"INSERT OR IGNORE INTO {table} SELECT ts_no_tz,open,high,low,close,volume "
-                f"FROM {table}_old ORDER BY source, ts_no_tz"
-            )
-            con.execute(f"DROP TABLE {table}_old")
-
-
 def write_bars(
     bars,
     db_path,
@@ -191,24 +142,7 @@ def write_bars(
     # WAL lets other processes read while we write (readers never block the writer and vice versa); the mode is
     # stored in the file, so it also applies to readers and to later runs
     con.execute("PRAGMA journal_mode=WAL")
-    cols = [r[1] for r in con.execute("PRAGMA table_info(ticks)")]
-    if cols and "open" not in cols:
-        con.close()
-        raise RuntimeError(
-            f"{db_path} has an old `ticks` schema (price instead of OHLCV); move or delete it"
-        )
-    src_cols = [r[1] for r in con.execute("PRAGMA table_info(sources)")]
-    if src_cols and src_cols != ["source_id", "detail"]:
-        con.close()
-        raise RuntimeError(
-            f"{db_path} has an old `sources` schema (no JSON `detail` column); move or delete it"
-        )
-    con.execute(TICKS_DDL)
-    con.execute(SOURCES_DDL)
-    drop_source_columns(con)
-    con.execute("CREATE INDEX IF NOT EXISTS ix_ticks_src_ts ON ticks(ts_no_tz)")
-    for table in TIMEFRAMES:
-        con.execute(COMPRESSED_DDL.format(table=table))
+    migrate(con, db_path)  # creates the tables of a new file; no-op if main.py already migrated it
     existing = get_source(con, symbol, instrument_type, expiry)
     source = (
         existing[0]
