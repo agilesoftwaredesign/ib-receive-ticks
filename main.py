@@ -1,4 +1,5 @@
 import argparse
+import dataclasses
 import logging
 import random
 import sys
@@ -204,6 +205,27 @@ class Pacer:
         self.first = False
 
 
+# bulky ContractDetails fields that are not stored in `sources.detail`
+IB_INFO_DROP = ("orderTypes", "validExchanges", "tradingHours", "liquidHours", "marketRuleIds")
+
+
+def ib_info(details: ContractDetails) -> dict:
+    """All fields of IB's ContractDetails (incl. the nested Contract) as a JSON-ready dict without empty values."""
+
+    def clean(v):
+        if isinstance(v, dict):
+            v = {k: clean(x) for k, x in v.items()}
+            return {k: x for k, x in v.items() if x not in (None, "", [], {})}
+        if isinstance(v, list):
+            return [clean(x) for x in v]
+        return v
+
+    info = clean(dataclasses.asdict(details))
+    for key in IB_INFO_DROP:
+        info.pop(key, None)
+    return info
+
+
 def fetch_instrument(
     ib: IB, inst: Instrument, cfg: Config, pacer: Pacer, days: int | None
 ) -> bool:
@@ -224,6 +246,7 @@ def fetch_instrument(
         f"({contract.primaryExchange or contract.exchange}, {contract.currency})"
     )
 
+    info = ib_info(details)
     name = (inst.name or contract.symbol).upper()
     out = default_out_path(cfg.settings.data, name, contract.secType, expiry)
     symbol_name = (
@@ -304,6 +327,7 @@ def fetch_instrument(
             expiry,
             contract.conId,
             tz,
+            info,
         )
         log.info(
             f"[{i}/{len(todo)}] {start.astimezone(tz):%Y-%m-%d %H:%M} -> {end.astimezone(tz):%H:%M}: "

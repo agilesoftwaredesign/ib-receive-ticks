@@ -170,7 +170,7 @@ The schema is derived from `rtt-convert/rtt_to_sqlite.py` with OHLCV instead of 
 
 | table | content |
 |---|---|
-| `sources` | one row per series, keyed by `source_id` (no other table references it); `detail` is a JSON object with `symbol`, `exchange`, `instrument_type`, `expiry`, `contract-id` and `imported_at` (last update, UTC ISO 8601) |
+| `sources` | one row per series, keyed by `source_id` (no other table references it); `detail` is a JSON object with `symbol`, `exchange`, `instrument_type`, `expiry`, `contract-id`, `imported_at` (last update, UTC ISO 8601) and `ib`: every non-empty field of IB's `ContractDetails` (`contract` = the full `Contract` with `conId`, `localSymbol`, `tradingClass`, `multiplier`, `currency`, ...; plus `minTick`, `timeZoneId`, `longName`, `industry`, ...; without the bulky `orderTypes`, `validExchanges`, `tradingHours`, `liquidHours` and `marketRuleIds`), refreshed on every write |
 | `ticks` | 1-second bars: `ts_no_tz, open, high, low, close, volume` |
 | `compression_M1`, `compression_M15`, `compression_M30`, `compression_H1`, `compression_D1` | compressions of `ticks`, same columns, keyed by `ts_no_tz` |
 

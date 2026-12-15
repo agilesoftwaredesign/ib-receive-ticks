@@ -118,6 +118,7 @@ def write_bars(
     expiry: str | None,
     contract_id: int,
     tz: ZoneInfo,
+    ib_info: dict | None = None,
 ):
     """Merge 1-second `bars` into the SQLite at `db_path` ; returns the stored tick count.
 
@@ -172,7 +173,9 @@ def write_bars(
             "contract-id": contract_id,
             "imported_at": now,
         }
-        detail = json.dumps(detail_json)
+        if ib_info:  # everything IB told us about the contract (Contract + ContractDetails), kept apart from our keys
+            detail_json["ib"] = ib_info
+        detail = json.dumps(detail_json, default=str)  # default=str: Decimal fields
         con.execute(
             "INSERT OR REPLACE INTO sources (source_id, detail) VALUES (?,?)",
             (source, detail),
